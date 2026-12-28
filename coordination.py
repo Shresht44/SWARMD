@@ -8,6 +8,9 @@ from dataclasses import dataclass
 
 LOST_AFTER = 2.0     # seconds of silence before a drone is presumed dead
 BID_WINDOW = 0.5     # seconds to collect bids before deciding
+LAUNCH_TIME = 3.0    # seconds spent choosing strips before take-off
+LAUNCH_ROUND = 0.25  # bidding window while still on the ground
+PATIENCE = 12.0      # idle seconds a cut-off drone waits before taking over
 
 
 @dataclass(frozen=True)
@@ -19,13 +22,16 @@ class Heartbeat:
 
 
 class Teammate:
-    def __init__(self, me, strip, routes):
+    def __init__(self, me, routes, team_size):
         self.me = me
+        self.team_size = team_size
         self.routes = routes            # every strip's waypoints, shared at launch
-        self.jobs = {strip: -1.0}       # own strip always beats an auction claim
+        self.jobs = {}                  # strip -> the cost it was won at
+        self.spare = False              # got no strip at launch: stays down
         self.done = set()
         self.lost = set()
         self._heard = {}                # sender -> (time, last Heartbeat)
+        self._idle_since = None
         self._bids, self._opened = {}, {}
 
     def heartbeat(self):
@@ -39,6 +45,15 @@ class Teammate:
     def finish(self, strip):
         self.done.add(strip)
         self.jobs.pop(strip, None)
+
+    def _cost(self, position, strip):
+        route = self.routes[strip]
+        return min(math.dist(position, p) for p in (route[0], route[-1]))
+
+    def _wins(self, strip, alive):
+        offers = [(self._bids[strip], self.me)]
+        offers += [(b.bids[strip], i) for i, b in alive.items() if strip in b.bids]
+        return min(offers)[1] == self.me
 
     def decide(self, now, position, workload):
         """Notice lost drones, bid for their strips and settle auctions.
@@ -57,19 +72,49 @@ class Teammate:
                     del self.jobs[strip]
 
         claimed = set(self.jobs) | {s for b in alive.values() for s in b.jobs}
-        orphans = {s for i in self.lost for s in self._heard[i][1].jobs}
-        orphans -= claimed | self.done
-        self._bids = {s: c for s, c in self._bids.items() if s in orphans}
+        unclaimed = set(self.routes) - claimed - self.done
 
-        for strip in sorted(orphans):
+        if now < LAUNCH_TIME:
+            self._launch(now, position, unclaimed, alive)
+            return
+        if not self.jobs and not self._opened.get("flying"):
+            self.spare = True
+        self._opened["flying"] = True
+        # Open for takeover: nobody alive holds it. That covers lost drones,
+        # and strips that nobody managed to claim on the ground.
+        self._bids = {s: c for s, c in self._bids.items() if s in unclaimed}
+        if self.spare:
+            return
+        if self.jobs:
+            self._idle_since = None
+        elif self._idle_since is None:
+            self._idle_since = now
+        # Hearing nobody probably means we are the one out of range. Finish our
+        # own work, then wait at the meeting point before assuming the worst.
+        if self.team_size > 1 and not alive and (
+                self.jobs or now - self._idle_since < PATIENCE):
+            self._bids = {}
+            return
+        for strip in sorted(unclaimed):
             if strip not in self._bids:
-                entry = min(math.dist(position, p)
-                            for p in (self.routes[strip][0], self.routes[strip][-1]))
-                self._bids[strip] = workload + entry
+                self._bids[strip] = workload + self._cost(position, strip)
                 self._opened[strip] = now
-            elif now - self._opened[strip] >= BID_WINDOW:
-                offers = [(self._bids[strip], self.me)]
-                offers += [(b.bids[strip], i) for i, b in alive.items()
-                           if strip in b.bids]
-                if min(offers)[1] == self.me:
-                    self.jobs[strip] = self._bids.pop(strip)
+            elif now - self._opened[strip] >= BID_WINDOW and self._wins(strip, alive):
+                self.jobs[strip] = self._bids.pop(strip)
+
+    def _launch(self, now, position, unclaimed, alive):
+        """Each empty-handed drone bids for one strip at a time: its nearest."""
+        if self.jobs:
+            self._bids = {}
+            return
+        if not set(self._bids) <= unclaimed:
+            self._bids = {}             # someone else got it: pick again
+        if not self._bids:
+            if unclaimed:
+                strip = min(unclaimed, key=lambda s: (self._cost(position, s), s))
+                self._bids = {strip: self._cost(position, strip)}
+                self._opened[strip] = now
+            return
+        strip = next(iter(self._bids))
+        if now - self._opened[strip] >= LAUNCH_ROUND and self._wins(strip, alive):
+            self.jobs[strip] = self._bids.pop(strip)
