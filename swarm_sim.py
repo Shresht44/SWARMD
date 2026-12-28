@@ -22,7 +22,9 @@ from collections import defaultdict
 import pygame
 from pygame.math import Vector2 as V
 
-from coordination import Teammate
+import radio
+import render
+from mission import SurveyMission
 
 W, H, N = 1000, 700, 15
 MAX_SPEED, MAX_ACC = 120.0, 200.0
@@ -45,11 +47,7 @@ WAYPOINT_BRAKE_ACCEL = 150.0
 SEPARATION_RADIUS = SAFE_DIST
 # During missions, avoidance acts only on a real conflict, so routes hold.
 MISSION_AVOID_DIST = 28.0
-SENSOR_RADIUS = 20
-COVER_CELL = 5            # coverage is measured on a grid of this size
-MIN_STRIP_WIDTH = 90      # one drone per this much survey width
-SURVEY_DONE_AT = 95.0     # percent covered
-MAX_LANE_GAP = 36         # under twice the sensor radius, so passes overlap
+RADIO_RANGE = 250         # px (25 m); survey messages hop between drones
 
 
 def slot_position(slot, target):
@@ -183,19 +181,7 @@ class Drone:
         return self.route[self.waypoint_index]
 
     def receive(self, nearby, loss):
-        # Keep only reachable neighbours. A dropped packet keeps the last known
-        # state until a new one arrives or the neighbour leaves radio range.
-        old_memory = self.memory
-        new_memory = {}
-        range_sq = COMM_RANGE * COMM_RANGE
-        for other in nearby:
-            if other.id == self.id or self.pos.distance_squared_to(other.pos) > range_sq:
-                continue
-            if random.random() >= loss:
-                new_memory[other.id] = (V(other.pos), V(other.vel))
-            elif other.id in old_memory:
-                new_memory[other.id] = old_memory[other.id]
-        self.memory = new_memory
+        radio.update_neighbour_table(self, nearby, COMM_RANGE, loss)
 
     def control(self, target, formation, waypoint_mode=False, safety_neighbours=()):
         if waypoint_mode:
@@ -296,43 +282,6 @@ def assign_demo_routes(drones):
         drone.set_route(waypoints)
 
 
-def drones_for_area(area, available=N):
-    return max(1, min(available, int(area.width // MIN_STRIP_WIDTH)))
-
-
-def assign_survey_routes(drones, area):
-    """Deploy only as many drones as the area has room for, one per strip.
-
-    The closest drones are picked and matched to strips from left to right,
-    which keeps their paths to the strips from crossing much.
-    """
-    count = drones_for_area(area, len(drones))
-    strip_width = area.width / count
-    margin_y = min(14.0, area.height * 0.08)
-    top, bottom = area.top + margin_y, area.bottom - margin_y
-    centre = V(area.center)
-    chosen = sorted(drones, key=lambda d: (d.pos.distance_squared_to(centre), d.id))[:count]
-    chosen.sort(key=lambda d: (d.pos.x, d.id))
-
-    for drone in drones:
-        drone.set_route(())
-        drone.memory = {}
-        drone.vel = V()
-
-    for index, drone in enumerate(chosen):
-        left = area.left + index * strip_width
-        points = []
-        lanes = max(3, math.ceil(strip_width / MAX_LANE_GAP))
-        for lane in range(lanes):
-            x = left + (lane + 0.5) * strip_width / lanes
-            ends = (top, bottom) if lane % 2 == 0 else (bottom, top)
-            points += [(x, ends[0]), (x, ends[1])]
-        if drone.pos.distance_squared_to(points[-1]) < drone.pos.distance_squared_to(points[0]):
-            points.reverse()
-        drone.set_route(points)
-        drone.survey_strip = index
-
-
 def assign_slots(drones, target):
     free = list(drones)
     for i in range(len(drones)):
@@ -348,39 +297,17 @@ class Swarm:
     Commands are ignored when they don't apply to the current mode.
     """
 
-    def __init__(self, count=N):
+    def __init__(self, count=N, radio_range=RADIO_RANGE):
+        self.radio_range = radio_range
         self.drones = [Drone(i) for i in range(count)]
         self.target = V(W / 2, H / 2)
         self.formation = False
         self.in_mission = False
         self.survey_mission = False
         self.hits = 0
-        self._area = None
-        self._cells, self.covered = 0, set()
-        self._team, self._strips, self._flown = {}, {}, {}
-        self._clock = 0.0
+        self.mission = None
         self._losses, self._loss_index = (0.0, 0.3, 0.7), 0
         self._touching = find_collisions(self.drones, build_grid(self.drones))
-
-    @property
-    def coverage(self):
-        """Percentage of the survey area a sensor has passed over."""
-        return 100.0 * len(self.covered) / self._cells if self._cells else 0.0
-
-    @property
-    def survey_done(self):
-        return self.coverage >= SURVEY_DONE_AT
-
-    def _paint(self, drone):
-        area, size, reach = self._area, COVER_CELL, SENSOR_RADIUS
-        x, y = drone.pos.x - area.left, drone.pos.y - area.top
-        cols, rows = math.ceil(area.width / size), math.ceil(area.height / size)
-        for i in range(max(0, int((x - reach) // size)),
-                       min(cols, int((x + reach) // size) + 1)):
-            for j in range(max(0, int((y - reach) // size)),
-                           min(rows, int((y + reach) // size) + 1)):
-                if ((i + 0.5) * size - x) ** 2 + ((j + 0.5) * size - y) ** 2 <= reach ** 2:
-                    self.covered.add((i, j))
 
     @property
     def loss(self):
@@ -415,79 +342,47 @@ class Swarm:
 
     def start_survey(self, area):
         if not self.in_mission:
-            for d in self.drones:
-                d.set_route(())
-            assign_survey_routes([d for d in self.drones if d.alive], area)
+            self.mission = SurveyMission(self.drones, area, self.radio_range)
             self.survey_mission = self.in_mission = True
-            self._area = pygame.Rect(area)
-            self._cells = (math.ceil(area.width / COVER_CELL)
-                           * math.ceil(area.height / COVER_CELL))
-            self.covered = set()
-            self._brief_team()
 
-    def _brief_team(self):
-        """Give each deployed drone its strip and the list of all strips."""
-        deployed = [d for d in self.drones if d.route]
-        self._strips = {d.survey_strip: [tuple(p) for p in d.route] for d in deployed}
-        self._team = {d.id: Teammate(d.id, d.survey_strip, self._strips)
-                      for d in deployed}
-        self._flown = {d.id: d.survey_strip for d in deployed}
+    # What the current (or last) survey knows.
+    @property
+    def coverage(self):
+        return self.mission.coverage if self.mission else 0.0
+
+    @property
+    def survey_done(self):
+        return bool(self.mission) and self.mission.done
+
+    @property
+    def owners(self):
+        return self.mission.owners if self.mission else {}
+
+    @property
+    def choosing(self):
+        return bool(self.mission) and self.mission.choosing
 
     @property
     def lost(self):
-        """Drones that any surviving teammate presumes dead."""
-        return {i for me, mate in self._team.items()
-                if self.drones[me].alive for i in mate.lost}
+        return self.mission.lost if self.mission else set()
 
     @property
     def strips_done(self):
-        done = set().union(*(m.done for m in self._team.values()))
-        return len(done), len(self._strips)
+        return self.mission.strips_done if self.mission else (0, 0)
 
     @property
     def finished(self):
-        done, total = self.strips_done
-        return total > 0 and done == total
-
-    def _coordinate(self, flying, dt):
-        """Exchange heartbeats, then let each drone decide what to fly."""
-        self._clock += dt
-        beats = [self._team[d.id].heartbeat() for d in flying]
-        for d in flying:
-            for beat in beats:        # relayed, so range doesn't limit delivery
-                if beat.sender != d.id and random.random() >= self.loss:
-                    self._team[d.id].hear(beat, self._clock)
-        for d in flying:
-            mate, strip = self._team[d.id], self._flown[d.id]
-            if strip is not None and d.navigation_complete:
-                mate.finish(strip)
-            left = [d.pos, *d.route[d.waypoint_index:]]
-            workload = sum(a.distance_to(b) for a, b in zip(left, left[1:]))
-            mate.decide(self._clock, tuple(d.pos), workload)
-            if strip not in mate.jobs:
-                self._fly_next(d, mate)
-
-    def _fly_next(self, drone, mate):
-        strip = min(mate.jobs, key=mate.jobs.get, default=None)
-        if strip is None:
-            if self._flown[drone.id] is not None:
-                drone.set_route((drone.pos,))       # hold here
-        else:
-            points = [V(p) for p in self._strips[strip]]
-            if drone.pos.distance_to(points[-1]) < drone.pos.distance_to(points[0]):
-                points.reverse()
-            drone.set_route(points)
-        self._flown[drone.id] = strip
+        return bool(self.mission) and self.mission.finished
 
     def toggle_mission(self):
-        if not self.in_mission and not self.has_routes:
+        if not (self.in_mission or self.has_routes or self.survey_mission):
             assign_demo_routes(self.drones)
         self.in_mission = not self.in_mission
 
     def restart_mission(self):
         if self.survey_mission:               # deploy the survivors afresh
             self.in_mission = False
-            self.start_survey(self._area)
+            self.start_survey(self.mission.area)
             return
         if not self.has_routes:
             assign_demo_routes(self.drones)
@@ -497,7 +392,6 @@ class Swarm:
                 d.waypoint_index = 0
                 d.navigation_complete = not d.route
         self.in_mission = True
-        self.covered = set()
 
     def cycle_loss(self):
         self._loss_index = (self._loss_index + 1) % len(self._losses)
@@ -507,9 +401,9 @@ class Swarm:
 
     def update(self, dt):
         """Advance one tick: radio, steering, movement, collision count."""
-        flying = self.flying
         if self.in_mission and self.survey_mission:
-            self._coordinate(flying, dt)
+            self.mission.coordinate(dt, self.loss)
+        flying = self.flying
         grid = build_grid(flying)
         for d in flying:
             d.receive(neighbours(d, grid), self.loss)
@@ -529,9 +423,7 @@ class Swarm:
         for d, acceleration in zip(flying, accelerations):
             d.move(acceleration, dt)
         if self.in_mission and self.survey_mission:
-            for d in flying:
-                if d.waypoint_index:      # past its first marker
-                    self._paint(d)
+            self.mission.paint(flying)
 
         contacts = find_collisions(flying, build_grid(flying))
         self.hits += len(contacts - self._touching)
@@ -546,7 +438,6 @@ def main():
     clock = pygame.time.Clock()
     swarm = Swarm()
     paused = False
-    drones = swarm.drones
     area_edit_mode = False
     survey_area = None
     partition_preview = False
@@ -622,109 +513,9 @@ def main():
         if not paused:
             swarm.update(dt)
 
-        waypoint_mode = swarm.in_mission   # read-only, for drawing
-
-        screen.fill((15, 18, 28))
-        if swarm.survey_mission and survey_area is not None:
-            for i, j in swarm.covered:
-                screen.fill((30, 70, 55), (swarm._area.left + i * COVER_CELL,
-                                           swarm._area.top + j * COVER_CELL,
-                                           COVER_CELL, COVER_CELL))
-
-        # Survey geometry is a planning overlay only at this milestone.
-        # The existing waypoint mission and flight controller are unchanged.
-        if survey_area is not None:
-            pygame.draw.rect(screen, (80, 190, 220), survey_area, 2)
-            if partition_preview:
-                count = drones_for_area(survey_area, len(drones))
-                strip_w = survey_area.width / count
-                for i in range(count):
-                    x = round(survey_area.left + i * strip_w)
-                    strip = pygame.Rect(x, survey_area.top,
-                                        max(1, round(strip_w)), survey_area.height)
-                    pygame.draw.rect(screen, (65, 115, 145), strip, 1)
-                    label = font.render(str(i + 1), True, (175, 210, 225))
-                    screen.blit(label, (strip.centerx - label.get_width() // 2,
-                                        survey_area.top + 6))
-        if drag_start is not None and drag_current is not None:
-            preview = pygame.Rect(round(min(drag_start.x, drag_current.x)),
-                                  round(min(drag_start.y, drag_current.y)),
-                                  round(abs(drag_current.x - drag_start.x)),
-                                  round(abs(drag_current.y - drag_start.y)))
-            pygame.draw.rect(screen, (255, 220, 100), preview, 2)
-
-        if waypoint_mode:
-            # Draw the immutable complete route. Completed markers remain
-            # visible; only their colour changes as progress is made.
-            for drone in drones:
-                if len(drone.route) > 1:
-                    pygame.draw.lines(screen, (65, 85, 115), False, drone.route, 1)
-                for index, point in enumerate(drone.route):
-                    if index < drone.waypoint_index:
-                        colour = (75, 185, 125)
-                    elif index == drone.waypoint_index and not drone.navigation_complete:
-                        colour = (255, 210, 90)
-                    else:
-                        colour = (100, 115, 145)
-                    pygame.draw.circle(screen, colour, (round(point.x), round(point.y)), 5, 1)
-
-        for drone in swarm.flying:
-            for neighbour_id in drone.memory:
-                pygame.draw.line(screen, (45, 60, 90), drone.pos,
-                                 drones[neighbour_id].pos)
-
-        for drone in drones:
-            if not drone.alive:                  # wreck: a red cross
-                x, y = drone.pos
-                for dx in (-6, 6):
-                    pygame.draw.line(screen, (230, 80, 80),
-                                     (x - dx, y - 6), (x + dx, y + 6), 3)
-                continue
-            if waypoint_mode and not drone.route:
-                colour = (90, 90, 100)          # landed, not deployed
-            elif waypoint_mode and drone.navigation_complete:
-                colour = (110, 235, 160)
-            else:
-                colour = (90, 200, 255)
-            pygame.draw.circle(screen, colour,
-                               (round(drone.pos.x), round(drone.pos.y)), 7)
-            endpoint = drone.pos + drone.vel * 0.15
-            pygame.draw.line(screen, (255, 255, 255), drone.pos, endpoint, 2)
-
-        if not waypoint_mode:
-            pygame.draw.circle(screen, (255, 90, 90), swarm.target, 8, 2)
-
-        if waypoint_mode:
-            flying = swarm.flying
-            completed = sum(drone.navigation_complete for drone in flying)
-            mission_name = "Survey" if swarm.survey_mission else "Waypoint"
-            progress = f"{completed}/{len(flying)} routes finished"
-            if swarm.survey_mission:
-                done, total = swarm.strips_done
-                progress = f"{done}/{total} strips, {len(swarm.lost)} lost"
-                if swarm.survey_done:
-                    progress += ", area DONE"
-                elif swarm.finished:
-                    progress += ", area INCOMPLETE"
-            mode_text = (f"{mission_name} mission {progress} "
-                         "| M: exit mission | R: restart mission")
-        else:
-            mode_text = ("Manual mode - V-formation" if swarm.formation
-                         else "Manual mode - Flocking")
-            if any(drone.route for drone in drones):
-                mode_text += " | M: resume mission"
-        if area_edit_mode:
-            mode_text = "Survey-area selection: drag left mouse to draw rectangle | A: exit"
-        elif survey_area is not None:
-            mode_text += " | A: draw area | P: preview strips | S: start survey"
-        else:
-            mode_text += " | A: define survey area"
-        screen.blit(font.render(mode_text, True, (220, 220, 220)), (10, 10))
-        status = (f"packet loss {int(swarm.loss * 100)}% | collisions {swarm.hits} "
-                  "| F, L, M, R, C, A, P, S, SPACE, click drone in mission = kill")
-        if swarm.survey_mission:
-            status = f"covered {swarm.coverage:.0f}% | " + status
-        screen.blit(font.render(status, True, (170, 170, 185)), (10, 32))
+        render.draw(screen, font, swarm, render.View(
+            area_edit_mode, survey_area, partition_preview,
+            drag_start, drag_current))
         pygame.display.flip()
 
     pygame.quit()

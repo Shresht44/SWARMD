@@ -30,3 +30,13 @@ Stage 2.4 step 1: coverage
 Stage 2.5 step 2
 - Click a drone during a mission to kill it.
 - Heartbeat failure detection, auction and takeover (coordination.py).
+- Drone count now depends on survey area; area shown on screen.
+
+Stage 3 part 1
+- Drones auction strips among themselves before take-off.
+
+Stage 3 part 2
+- Limited radio range with multi-hop relay; finished drones meet at the centre.
+
+Restructure
+- New radio.py, mission.py and render.py. No behaviour change.

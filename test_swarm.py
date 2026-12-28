@@ -3,7 +3,14 @@ import unittest
 
 import pygame
 
+from coordination import LAUNCH_TIME
 from swarm_sim import Swarm
+
+
+def launch(swarm):
+    """Let the drones finish choosing strips before take-off."""
+    for _ in range(int(LAUNCH_TIME * 60) + 2):
+        swarm.update(1 / 60)
 
 
 def run_survey(width, height, seconds=90):
@@ -13,7 +20,7 @@ def run_survey(width, height, seconds=90):
                                    width, height))
     for _ in range(seconds * 60):
         swarm.update(1 / 60)
-        if all(d.navigation_complete for d in swarm.flying):
+        if swarm.finished:
             break
     return swarm
 
@@ -54,6 +61,7 @@ class Kill(unittest.TestCase):
         swarm = Swarm()
         area = pygame.Rect(200, 150, 600, 400)
         swarm.start_survey(area)
+        launch(swarm)
         for _ in range(120):
             swarm.update(1 / 60)
         victim = swarm.flying[0]
@@ -78,6 +86,7 @@ def survey_with_kills(kill_at, loss_steps=0, victims=1):
     for _ in range(loss_steps):
         swarm.cycle_loss()
     swarm.start_survey(pygame.Rect(200, 150, 600, 400))
+    launch(swarm)
     for _ in range(int(kill_at * 60)):
         swarm.update(1 / 60)
     dead = [d.id for d in swarm.flying[:victims]]
@@ -106,6 +115,58 @@ class Takeover(unittest.TestCase):
             with self.subTest(loss_steps=loss_steps, victims=victims):
                 swarm, _ = survey_with_kills(3, loss_steps, victims)
                 run(swarm, 120)
+                self.assertTrue(swarm.finished)
+                self.assertGreaterEqual(swarm.coverage, 95)
+
+
+class DroneCount(unittest.TestCase):
+    def test_drone_count_follows_the_area(self):
+        # (width px, height px) -> drones; 10 px = 1 m, one drone per 400 m2
+        for size, expected in (((900, 100), 3), ((300, 300), 3),
+                               ((600, 400), 6), ((900, 600), 10),
+                               ((100, 600), 1)):
+            with self.subTest(size=size):
+                swarm = Swarm()
+                swarm.start_survey(pygame.Rect((50, 60), size))
+                launch(swarm)
+                self.assertEqual(len(swarm.flying), expected)
+
+
+class Launch(unittest.TestCase):
+    def test_drones_give_every_strip_exactly_one_owner(self):
+        for loss_steps in (0, 1, 2):            # 0%, 30%, 70% packet loss
+            for seed in range(5):
+                with self.subTest(loss_steps=loss_steps, seed=seed):
+                    random.seed(seed)
+                    swarm = Swarm()
+                    for _ in range(loss_steps):
+                        swarm.cycle_loss()
+                    swarm.start_survey(pygame.Rect(50, 60, 900, 600))
+                    self.assertEqual(swarm.owners, {})   # nothing pre-assigned
+                    launch(swarm)
+                    held = sorted(s for jobs in swarm.owners.values() for s in jobs)
+                    self.assertEqual(held, list(range(10)))
+                    self.assertTrue(all(len(j) == 1 for j in swarm.owners.values()))
+
+
+class RadioRange(unittest.TestCase):
+    def test_a_cut_off_drone_sticks_to_its_own_strip(self):
+        random.seed(1)
+        swarm = Swarm(radio_range=0)            # nobody can hear anybody
+        swarm.start_survey(pygame.Rect(200, 150, 600, 400))
+        launch(swarm)
+        run(swarm, 5)
+        self.assertTrue(all(len(j) == 1 for j in swarm.owners.values()))
+
+    def test_survey_still_completes_with_short_or_no_radio(self):
+        for radio_range in (0, 150, 250):
+            with self.subTest(radio_range=radio_range):
+                random.seed(1)
+                swarm = Swarm(radio_range=radio_range)
+                swarm.start_survey(pygame.Rect(50, 60, 900, 600))
+                launch(swarm)
+                swarm.kill(swarm.flying[0].id)
+                run(swarm, 300)
                 self.assertTrue(swarm.finished)
                 self.assertGreaterEqual(swarm.coverage, 95)
 

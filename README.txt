@@ -36,11 +36,25 @@ What this build does:
   - Routes remain fixed after assignment. Press S again in manual mode to create
     a new assignment for the currently selected survey rectangle.
 
-Lost drones (coordination.py):
+Lost drones (coordination.py, radio.py):
   - Drones send heartbeats; 2 s of silence marks a drone as lost.
   - Flying survivors bid for its unfinished strips and redo each one fully.
-  - Messages are assumed to be relayed, so radio range does not limit them.
-  - Strips are split at launch by the program; only takeover is decentralised.
+  - Radio range is 25 m (RADIO_RANGE); messages hop between drones.
+  - A cut-off drone finishes its own strip, waits at the survey centre, and
+    only takes over other strips after 12 s of hearing nobody.
+  - Very short range can make two drones fly one strip and collide.
+  - At launch, drones spend 3 s auctioning the strips among themselves.
+    The number of strips comes from the survey area. Unassigned drones stay down.
+
+Drone count: one per 400 m2 of survey area (10 px = 1 m), limited to one per
+  9 m of width so that neighbouring lanes stay apart.
+
+Files:
+  swarm_sim.py     drones, flying modes, the Swarm class, keyboard and mouse
+  mission.py       one survey: strips, takeover, coverage
+  coordination.py  what each drone knows and how it bids
+  radio.py         range, relaying and packet loss
+  render.py        drawing
 
 Important limitations:
   - Coverage is a simple 2D sensor circle, not a model of a real camera.
