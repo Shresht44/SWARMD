@@ -1,4 +1,4 @@
-SWARMD - Stage 2.4 survey coverage
+SWARMD 
 
 Run:
   python -m pip install -r requirements.txt
