@@ -1,0 +1,77 @@
+SWARMD Stage 2.2.1 executable survey update
+
+- Connected survey partitions to autonomous drone task assignment.
+- Added S to allocate strips and launch survey execution.
+- Generated fixed three-lane lawnmower routes inside each strip.
+- Added deterministic greedy nearest-entry assignment of drones to strips.
+- Preserved existing waypoint controller, local predictive safety sensing,
+  mission toggle, restart, and manual-mode controls.
+- Updated README with workflow, limitations, and complexity.
+
+Validation: Python syntax compilation passed. Graphical runtime and swarm
+performance have not been verified in this environment.
+
+Stage 2.2.2 fixes
+- Drone count now depends on survey width; spare drones stay landed.
+- Tighter avoidance during missions; drones stay inside the window.
+- Selection mode closes on S/M; two-line status bar; slot set at startup.
+
+Stage 2.3 restructure
+- Simulation moved into a Swarm class; main() only handles input and drawing.
+- Avoidance and V-formation slots are now separate functions.
+
+Stage 2.4 step 1: coverage
+- Sensor radius paints the survey area; percentage shown on screen.
+- Lane count grows with strip width to avoid gaps.
+- First tests in test_swarm.py (python -m unittest).
+- Coverage now starts only after a drone reaches its first marker.
+- Survey area marked DONE at 95% coverage; test time limit; README updated.
+
+Stage 2.5 step 2
+- Click a drone during a mission to kill it.
+- Heartbeat failure detection, auction and takeover (coordination.py).
+- Drone count now depends on survey area; area shown on screen.
+
+Stage 3 part 1
+- Drones auction strips among themselves before take-off.
+
+Stage 3 part 2
+- Limited radio range with multi-hop relay; finished drones meet at the centre.
+
+Restructure
+- New radio.py, mission.py and render.py. No behaviour change.
+
+Stage 4 step 1
+- Real speed and acceleration limits; avoidance retuned and given priority.
+
+Restructure
+- Flight code moved to flight.py; shared closest-approach function. No behaviour change.
+
+Stage 4 step 2
+- Wind with gusts (W to toggle); drones learn and compensate for it.
+
+Bug fix
+- Out-of-range drones are no longer treated as lost straight away.
+
+Formation survey
+- Single docking station, wait at first and last markers, escorted takeovers.
+- Arrived drones hold position in wind; launch auction now 4 s.
+- Backspace resets the program to its starting state.
+
+Fixes
+- Lane ends moved closer to the area edge (short areas fell below 95% coverage).
+- Key list moved to the bottom of the window.
+- Drones left without a strip return to the dock and land.
+
+Restructure
+- One Task (phase and strip) per drone in mission.py. No behaviour change.
+
+Stage 4 step 3
+- Navigation separated from avoidance; GPS noise (G), tighter lanes with it, wider dock pads.
+
+Stage 4 step 3b
+- GPS fixes at 5 Hz with a per-drone filter; less twitching. Landing check stays on true position.
+
+Stage 4 GPS fix
+- G is ignored during a mission. Switching noise on mid-survey kept the wide
+  lanes and left gaps (about 87% coverage).
